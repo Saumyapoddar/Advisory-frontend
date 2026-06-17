@@ -5,7 +5,7 @@ import { Building2, FileText, Landmark, ArrowRight, ArrowLeft, Check, Star, Cloc
 // Set this to your deployed backend URL (Railway), e.g. "https://compliai.up.railway.app".
 // Leave it blank to run in DEMO MODE: OTP accepts any 6 digits, payment is faked,
 // dashboard shows mock data — exactly the old behaviour, so the site still demos offline.
-const API_BASE = ""; // <-- paste backend URL here when deployed
+const API_BASE = import.meta.env.VITE_API_BASE || ""; // set VITE_API_BASE in Vercel → Settings → Environment Variables
 
 const apiOn = () => API_BASE.trim().length > 0;
 
