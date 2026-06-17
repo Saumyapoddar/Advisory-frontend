@@ -9,10 +9,12 @@ const API_BASE = import.meta.env.VITE_API_BASE || ""; // set VITE_API_BASE in Ve
 
 const apiOn = () => API_BASE.trim().length > 0;
 
-async function apiPost(path, body) {
+async function apiPost(path, body, token) {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = "Bearer " + token;
   const res = await fetch(API_BASE + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body || {}),
   });
   if (!res.ok) {
@@ -23,20 +25,27 @@ async function apiPost(path, body) {
   return res.json();
 }
 
-async function apiGet(path) {
-  const res = await fetch(API_BASE + path);
-  if (!res.ok) throw new Error("Request failed");
+async function apiGet(path, token) {
+  const headers = {};
+  if (token) headers.Authorization = "Bearer " + token;
+  const res = await fetch(API_BASE + path, { headers });
+  if (!res.ok) {
+    let detail = "Request failed";
+    try { detail = (await res.json()).detail || detail; } catch {}
+    throw new Error(detail);
+  }
   return res.json();
 }
 
 const api = {
   sendOtp:   (phone) => apiPost("/otp/send", { phone }),
   verifyOtp: (phone, code) => apiPost("/otp/verify", { phone, code }),
+  dashboardLogin: (phone, code) => apiPost("/dashboard/login", { phone, code }),
   saveLead:  (service, payload) => apiPost("/leads/" + service, payload),
   createOrder: (body) => apiPost("/payments/create-order", body),
   verifyPayment: (body) => apiPost("/payments/verify", body),
-  listLeads: (status) => apiGet("/dashboard/leads" + (status && status !== "All" ? "?status=" + encodeURIComponent(status) : "")),
-  setLeadStatus: (id, status) => apiPost(`/dashboard/leads/${id}/status?status=${encodeURIComponent(status)}`, {}),
+  listLeads: (status, token) => apiGet("/dashboard/leads" + (status && status !== "All" ? "?status=" + encodeURIComponent(status) : ""), token),
+  setLeadStatus: (id, status, token) => apiPost(`/dashboard/leads/${id}/status?status=${encodeURIComponent(status)}`, {}, token),
 };
 
 // Loads the Razorpay Checkout script once, on demand.
@@ -163,7 +172,7 @@ function StepBar({ step, total, color }) {
 }
 
 // ── SHARED OTP STEP ────────────────────────────────────────────────────────────
-function OTPStep({ phone, color, otp, onChange, onVerify, onBack, verifyLabel = "Verify & continue" }) {
+function OTPStep({ phone, color, otp, onChange, onVerify, onBack, verifyLabel = "Verify & continue", verifyFn }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
@@ -174,8 +183,8 @@ function OTPStep({ phone, color, otp, onChange, onVerify, onBack, verifyLabel = 
     if (!apiOn()) { onVerify(); return; }
     setBusy(true);
     try {
-      await api.verifyOtp(phone, otp);
-      onVerify();
+      const result = await (verifyFn ? verifyFn(phone, otp) : api.verifyOtp(phone, otp));
+      onVerify(result);
     } catch (e) {
       setErr(e.message || "Invalid or expired OTP");
     } finally {
@@ -1446,18 +1455,43 @@ const STATUS_CYCLE = { "New": "In Progress", "In Progress": "Completed", "Comple
 
 function CADashboard({ onHome }) {
   const [loggedIn, setLoggedIn] = useState(false);
+  const [caToken, setCaToken] = useState("");
   const [step, setStep] = useState(0); // 0 = phone, 1 = otp
   const [phone, setPhone] = useState("");
   const [otp, setOtp] = useState("");
   const [leads, setLeads] = useState(MOCK_LEADS);
   const [filter, setFilter] = useState("All");
 
+  // Stay logged in across refreshes if we still have a valid-looking token.
+  useEffect(() => {
+    const saved = localStorage.getItem("ca_token") || "";
+    if (saved && apiOn()) {
+      setCaToken(saved);
+      setLoggedIn(true);
+    }
+  }, []);
+
+  const handleLoginSuccess = (result) => {
+    if (apiOn() && result?.token) {
+      localStorage.setItem("ca_token", result.token);
+      setCaToken(result.token);
+    }
+    setLoggedIn(true);
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem("ca_token");
+    setCaToken("");
+    setLoggedIn(false);
+    onHome();
+  };
+
   // When logged in with backend on, pull real leads and normalise to table shape.
   useEffect(() => {
     if (!loggedIn || !apiOn()) return;
     (async () => {
       try {
-        const r = await api.listLeads("All");
+        const r = await api.listLeads("All", caToken);
         const svcLabel = { bizreg: "Business Registration", gst: "GST Compliance", mca: "MCA Filings" };
         const rows = (r.leads || []).map(l => ({
           id: l.id,
@@ -1468,9 +1502,16 @@ function CADashboard({ onHome }) {
           status: l.status || "New",
         }));
         setLeads(rows);
-      } catch (e) {}
+      } catch (e) {
+        // Token expired or rejected mid-session → kick back to login.
+        if (e.message && e.message.toLowerCase().includes("logged in")) {
+          localStorage.removeItem("ca_token");
+          setCaToken("");
+          setLoggedIn(false);
+        }
+      }
     })();
-  }, [loggedIn]);
+  }, [loggedIn, caToken]);
 
   if (!loggedIn) {
     return (
@@ -1494,7 +1535,7 @@ function CADashboard({ onHome }) {
             </button>
           </>
         ) : (
-          <OTPStep phone={phone} color="#4D91D2" otp={otp} onChange={setOtp} onVerify={() => setLoggedIn(true)} onBack={() => setStep(0)} verifyLabel="Verify & log in" />
+          <OTPStep phone={phone} color="#4D91D2" otp={otp} onChange={setOtp} onVerify={handleLoginSuccess} onBack={() => setStep(0)} verifyLabel="Verify & log in" verifyFn={apiOn() ? (p, c) => api.dashboardLogin(p, c) : undefined} />
         )}
 
         <button onClick={onHome} className="int" style={{ display: "block", margin: "24px auto 0", background: "none", border: "none", color: "#4D91D2", fontSize: 13, cursor: "pointer" }}>← Back to site</button>
@@ -1507,7 +1548,7 @@ function CADashboard({ onHome }) {
     if (!cur) return;
     const next = STATUS_CYCLE[cur.status];
     setLeads(prev => prev.map(l => l.id === id ? { ...l, status: next } : l));
-    if (apiOn()) api.setLeadStatus(id, next).catch(() => {});
+    if (apiOn()) api.setLeadStatus(id, next, caToken).catch(() => {});
   };
 
   const filtered = filter === "All" ? leads : leads.filter(l => l.status === filter);
@@ -1523,7 +1564,7 @@ function CADashboard({ onHome }) {
       <div className="dash-sidebar">
         <div className="dash-link active"><LayoutGrid size={16} aria-hidden="true" /> Overview</div>
         <div className="dash-link"><Users size={16} aria-hidden="true" /> Clients</div>
-        <div className="dash-link" onClick={onHome}><LogOut size={16} aria-hidden="true" /> Exit portal</div>
+        <div className="dash-link" onClick={handleLogout}><LogOut size={16} aria-hidden="true" /> Exit portal</div>
       </div>
 
       <div style={{ flex: 1, padding: "32px 28px", background: "#FFFFFF" }}>
